@@ -1,0 +1,1872 @@
+widget "Garmin Connect" {
+  size: 3x2
+  minSize: 3x2
+  meta { owl: 21; version: "0.1.0"; description: "Resumen de Garmin Connect, descanso y entrenamiento." }
+  requires { pacman: ["bash", "python", "python-pip", "ca-certificates"] }
+
+  state apiKey = null secret
+  state accessToken = null secret
+  state tokenReply = 0
+  state requesting = false
+  state refreshAt = 0
+  state authCode = null
+  state sharedConfigured = false
+  state confirmingKeyChange = false
+  state lastUpdate = null persist
+  state section = "Descanso"
+  state selectedStepDate = null
+  state selectedRestDate = null
+  state chartPositions = {}
+  state historyPosition = 0
+  state historyTarget = 0
+  state historyDelay = 0
+  state entranceProgress = 1
+  state replayPosition = 0
+  state replayPlaying = false
+  state monthDrag = 0
+  state settling = false
+  state slideTarget = 0
+  state monthCache = {}
+  fps: settling || monthDrag != 0 ? 60 : (screenWidth ?? 0) > 0 && (entranceProgress < 1 || (section == "Entreno" && (replayPlaying || historyPosition != historyTarget || historyDelay > 0))) ? 30 : 10
+  source clockTime = clock every 1m
+
+  when !sharedConfigured && apiKey != null && !requesting && clockTime != null && clockTime >= refreshAt {
+    requesting = true
+    tokenReply = post("https://personal.connectapi.garmin.com/personalapitoken-service/personal-api/personal-api-key/token",
+      null, {Authorization: "ApiKey ${apiKey}"})
+  }
+
+  on tokenReply {
+    if value != 0 && requesting && !sharedConfigured && apiKey != null {
+      authCode = value.code
+      if value.ok && value.out != null && len(split(trim(value.out), ".")) == 3 {
+        accessToken = trim(value.out)
+        refreshAt = clockTime + 23h
+      } else {
+        accessToken = null
+        refreshAt = clockTime + (contains([400, 401, 403, 404], value.code) ? 24h : 5m)
+      }
+      tokenReply = 0
+      requesting = false
+    }
+  }
+
+  source legacyRecent = http(sharedConfigured || apiKey == null || accessToken == null ? null :
+    "https://personal.connectapi.garmin.com/activitylist-service/activities/search/activities?start=0&limit=10",
+    {Authorization: "Bearer ${accessToken}", Accept: "application/json"}) every 15m timeout 15s json status
+
+  let today = clockTime == null ? null : fmtTime(clockTime, "yyyy-MM-dd")
+  let midnight = parseTime(today)
+  // Anchor date arithmetic at noon so the calendar day survives a daylight-saving change.
+  let noon = midnight + 12h
+  let weekday = indexOf(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], fmtTime(noon, "EEE", null, "en"))
+  let monday = fmtTime(noon - max(0, weekday) * 24h, "yyyy-MM-dd")
+  let priorMonday = fmtTime(noon - (max(0, weekday) + 7) * 24h, "yyyy-MM-dd")
+  let dates = range(7).map(i => fmtTime(noon - (6 - i) * 24h, "yyyy-MM-dd"))
+  let firstDay = dates[0]
+  let legacyReady = !sharedConfigured && apiKey != null && accessToken != null && today != null
+
+  source legacyWellness = http(legacyReady ?
+    "https://personal.connectapi.garmin.com/usersummary-service/v2/dailysummaries?startDate=${enc(firstDay)}&endDate=${enc(today)}" : null,
+    {Authorization: "Bearer ${accessToken}"}) every 15m timeout 15s json status
+  source legacySleep = http(legacyReady ?
+    "https://personal.connectapi.garmin.com/sleep-service/sleep/dailySleepSummariesByDate?startDate=${enc(firstDay)}&endDate=${enc(today)}" : null,
+    {Authorization: "Bearer ${accessToken}"}) every 30m timeout 15s json status
+  source legacyHrv = http(legacyReady ?
+    "https://personal.connectapi.garmin.com/hrv-service/hrv/daily/${enc(firstDay)}/${enc(today)}" : null,
+    {Authorization: "Bearer ${accessToken}"}) every 30m timeout 15s json status
+  source legacyBattery = http(legacyReady ?
+    "https://personal.connectapi.garmin.com/wellness-service/wellness/bodyBattery/reports/daily?startDate=${enc(today)}&endDate=${enc(today)}" : null,
+    {Authorization: "Bearer ${accessToken}"}) every 15m timeout 15s json status
+  source legacyTraining = http(legacyReady ?
+    "https://personal.connectapi.garmin.com/activitylist-service/activities/search/activities?start=0&limit=99&startDate=${enc(priorMonday)}&endDate=${enc(today)}" : null,
+    {Authorization: "Bearer ${accessToken}"}) every 15m timeout 15s json status
+
+  source sharedSummary = cmd("~/.local/share/garmin-route/venv/bin/python ~/.config/omalauncher/widgets/garmin-route.py summary --dates ${sh(firstDay ?? "")} ${sh(today ?? "")} ${sh(priorMonday ?? "")}") every 15m timeout 35s json optional
+
+  on legacyWellness first {
+    if legacyReady && value.ok { lastUpdate = clockTime }
+  }
+  on sharedSummary first {
+    if value.status == "ready" && value.received != null { lastUpdate = value.received }
+    if value.status == "ready" && !sharedConfigured {
+      sharedConfigured = true
+      apiKey = null
+      accessToken = null
+      tokenReply = 0
+      requesting = false
+    }
+  }
+
+  let useShared = sharedConfigured || sharedSummary.status == "ready"
+  let connected = useShared ? sharedSummary.status == "ready" : apiKey != null && accessToken != null
+  let recent = useShared ? sharedSummary.recent : legacyRecent
+  let wellness = useShared ? sharedSummary.wellness : legacyWellness
+  let sleep = useShared ? sharedSummary.sleep : legacySleep
+  let hrv = useShared ? sharedSummary.hrv : legacyHrv
+  let battery = useShared ? sharedSummary.battery : legacyBattery
+  let training = useShared ? sharedSummary.training : legacyTraining
+
+  let days = connected && wellness.ok ? (wellness.out.data ?? []) : []
+  let nights = connected && sleep.ok ? (sleep.out ?? []) : []
+  let hrvDays = connected && hrv.ok ? (hrv.out.hrvSummaries ?? []) : []
+  let day = find(days, entry => entry.calendarDate == today)
+  let sleepWeek = dates.map(date => find(nights, entry => entry.calendarDate == date))
+  let sleepSeconds = last(sleepWeek).sleepTimeSeconds
+  let sleepHours = sleepWeek.map(night => night.sleepTimeSeconds / 3600)
+  let hrvTrend = dates.map(date => find(hrvDays, entry => entry.calendarDate == date).lastNightAvg)
+  let pulseTrend = dates.map(date => find(days, entry => entry.calendarDate == date).heartRate.restingValue)
+  let stressTrend = dates.map(date => find(days, entry => entry.calendarDate == date).stress.avgLevel)
+  let stepDays = dates.map(date => find(days, entry => entry.calendarDate == date).movement.steps)
+  let stepTrend = stepDays.map(entry => entry.value >= 0 ? entry.value : null)
+  let stepGoals = stepDays.map(entry => entry.goal > 0 ? entry.goal : null)
+  let stepPeak = max(1, max(stepTrend))
+  let steps = day.movement.steps.value
+  let weekSteps = drop(stepTrend, 6 - max(0, weekday))
+  let weeklyTotal = weekday >= 0 && all(weekSteps, v => v != null) ? sum(weekSteps) : null
+  let weeklyText = weeklyTotal == null ? "—" : fmtNum(weeklyTotal)
+  let stepGoal = day.movement.steps.goal
+  let batteryLevel = day.bodyBattery.latestValue
+  let stressToday = day.stress.avgLevel
+  let trendStart = fmtTime(parseTime(firstDay), "d MMM", null, "es")
+  let trendEnd = fmtTime(midnight, "d MMM", null, "es")
+
+  let batteryDay = connected && battery.ok ? find(battery.out ?? [], entry => entry.date == today) : null
+  let descriptors = batteryDay.bodyBatteryValueDescriptorDTOList ?? []
+  let batteryIndex = find(descriptors, d => d.bodyBatteryValueDescriptorKey == "bodyBatteryLevel").bodyBatteryValueDescriptorIndex
+  let timeIndex = find(descriptors, d => d.bodyBatteryValueDescriptorKey == "timestamp").bodyBatteryValueDescriptorIndex
+  let batteryPoints = batteryIndex == null || timeIndex == null ? [] :
+    (batteryDay.bodyBatteryValuesArray ?? []).map(row => {
+      v: num(get(row, batteryIndex)),
+      seconds: (num(get(row, timeIndex)) > 100000000000 ?
+        num(get(row, timeIndex)) / 1000 : num(get(row, timeIndex))) ?? parseTime(get(row, timeIndex))
+    }).filter(point => point.v != null && point.v >= 0 && point.v <= 100 && point.seconds != null)
+      .sortBy(point => point.seconds)
+  let batterySeries = batteryPoints.map(point => {
+    x: (point.seconds - midnight) / 24h, v: point.v, seconds: point.seconds
+  }).filter(point => point.x >= 0 && point.x <= 1)
+
+  let activities = connected && recent.ok ? (recent.out ?? []) : []
+  let latestActivity = activities[0]
+  let latestDate = parseTime(split(latestActivity.startTimeLocal ?? "", " ")[0])
+  let latestId = latestActivity.activityId == null ? "" : str(latestActivity.activityId)
+  let historyEnd = max(0, len(activities) - 1)
+  let historyIndex = clamp(round(historyPosition), 0, historyEnd)
+  let selectedIndex = clamp(historyTarget, 0, historyEnd)
+  let selectedActivity = activities[selectedIndex]
+  let selectedId = selectedActivity.activityId == null ? "" : str(selectedActivity.activityId)
+  let historicalRouteId = section == "Entreno" && selectedId != latestId ? selectedId : ""
+  let routeCommand = "~/.local/share/garmin-route/venv/bin/python ~/.config/omalauncher/widgets/garmin-route.py"
+  source latestRouteReply = cmd("~/.local/share/garmin-route/venv/bin/python ~/.config/omalauncher/widgets/garmin-route.py ${sh(latestId)}") every 15m timeout 40s json optional
+  source historicalRouteReply = cmd("~/.local/share/garmin-route/venv/bin/python ~/.config/omalauncher/widgets/garmin-route.py ${sh(historicalRouteId)}") every 15m timeout 40s json optional
+  let latestRoute = latestRouteReply.activity == latestId && latestRouteReply.status == "ready" ? latestRouteReply.geometry : null
+  let routeReply = selectedId == latestId ? latestRouteReply : historicalRouteReply
+  let routeStatus = routeReply.activity == selectedId ? routeReply.status : null
+  let route = routeStatus == "ready" ? routeReply.geometry : null
+  let routeMap = routeStatus == "ready" ? routeReply.map : null
+
+  let replay = routeReply.activity == selectedId ? routeReply.replay : null
+  let replayPoints = (routeMap == null ? route.replay : routeMap.replay) ?? []
+  let replaySamples = replay.samples ?? []
+  let replayAvailable = len(replayPoints) > 1 || len(replaySamples) > 1
+  let replayNeedsKey = routeReply.activity == selectedId && routeReply.replayNeedsKey == true
+  let trainingActivities = connected && training.ok ? (training.out ?? []) : []
+  let thisWeek = trainingActivities.filter(activity => parseTime(split(activity.startTimeLocal ?? "", " ")[0]) >= parseTime(monday))
+  let lastWeek = trainingActivities.filter(activity => parseTime(split(activity.startTimeLocal ?? "", " ")[0]) < parseTime(monday))
+  let thisWeekDistance = sum(thisWeek, entry => entry.distance ?? 0)
+  let lastWeekDistance = sum(lastWeek, entry => entry.distance ?? 0)
+  let weekDistancePeak = max(1, thisWeekDistance, lastWeekDistance)
+
+  let reveal = 1 - pow(1 - entranceProgress, 2)
+  every frame {
+    if entranceProgress < 1 && (screenWidth ?? 0) > 0 {
+      entranceProgress = min(1, entranceProgress + dt / 0.9)
+    }
+    if section == "Entreno" && (screenWidth ?? 0) > 0 {
+      if historyDelay > 0 {
+        historyDelay = max(0, historyDelay - dt)
+        if historyDelay == 0 { historyTarget = historyIndex }
+      } else if historyPosition != historyTarget {
+        let target = clamp(historyTarget, 0, historyEnd)
+        let remaining = target - historyPosition
+        historyPosition = abs(remaining) < 0.006 ? target : historyPosition + remaining * min(1, dt * 10)
+      }
+      if replayPlaying && replayAvailable {
+        replayPosition = min(1, replayPosition + dt / 18)
+        if replayPosition >= 1 { replayPlaying = false }
+      }
+    }
+  }
+
+  on selectedId {
+    replayPlaying = false
+    replayPosition = 0
+  }
+
+  on latestId {
+    historyDelay = 0
+    historyPosition = 0
+    historyTarget = 0
+  }
+
+  let statusText = requesting && !connected ? "Conectando…" :
+    sharedSummary.status == "key" || (!useShared && contains([400, 401, 403, 404], authCode)) ?
+      "Revisa la clave personal" :
+    sharedSummary.status == "setup" && apiKey == null ? "Toca para conectar" :
+    sharedSummary.status == "retry" ? "Garmin Connect no está disponible" : "Cargando datos de Garmin…"
+
+  let cardInk = "#19263b"
+  let plotInk = "#101a2b"
+  let pixelGrid = "#344760"
+  let pixelText = "#f4f3ff"
+  let pixelMuted = "#b4c3db"
+  let pixelMint = "#78f7c4"
+  let pixelLilac = "#c9afff"
+  let pixelGold = "#ffd180"
+  let pixelRose = "#ff96b0"
+  let sleepStages = [
+    {label: "Profundo", field: "deepSleepSeconds", tint: "#83a8ff"},
+    {label: "Ligero", field: "lightSleepSeconds", tint: pixelLilac},
+    {label: "REM", field: "remSleepSeconds", tint: pixelRose},
+    {label: "Despierto", field: "awakeSleepSeconds", tint: pixelGold}
+  ]
+  let sleepStageTotals = sleepWeek.map(night => sum(sleepStages, stage => max(0, get(night, stage.field) ?? 0)))
+  let lastNightWithStages = last(range(len(sleepStageTotals)).filter(i => sleepStageTotals[i] > 0))
+  let chosenRestDay = indexOf(dates, selectedRestDate)
+  let restDayIndex = chosenRestDay >= 0 ? chosenRestDay : len(dates) - 1
+
+  let sportIcons = {
+    run: {tint: pixelMint, rows: ["...xx..", "...xx..", "..xx.x.", ".x.xxx.", "...xx..", "..x..x.", ".xx...x"]},
+    walk: {tint: pixelLilac, rows: ["...xx..", "...xx..", "..xxx..", ".x.x.x.", "...xx..", "..x.x..", "..x..x."]},
+    bike: {tint: pixelGold, rows: ["....x..", "...xx..", "..x..x.", ".xxxxx.", "xx..xxx", "x.x.x.x", "xxx.xxx"]},
+    swim: {tint: "#82dcff", rows: [".....x.", "..xx.xx", ".x..xx.", "xxxx...", ".......", ".xx.xx.", "x..x..x"]},
+    strength: {tint: pixelRose, rows: [".......", ".x...x.", "xx...xx", "xxxxxxx", "xx...xx", ".x...x.", "......."]},
+    racquet: {tint: pixelGold, rows: ["....xx.", "...xxxx", "...xxxx", "...xxx.", "..xx...", ".xx....", ".x....."]},
+    hike: {tint: "#a9e49b", rows: [".......", "..x....", ".xxx.x.", ".x.xxx.", "xx.x.xx", "x.....x", "xxxxxxx"]},
+    snow: {tint: "#b1e6ff", rows: ["...x...", ".x.x.x.", "..xxx..", "xxxxxxx", "..xxx..", ".x.x.x.", "...x..."]},
+    other: {tint: pixelMuted, rows: ["...x...", "..xxx..", ".xx.xx.", "xx...xx", ".xx.xx.", "..xxx..", "...x..."]}
+  }
+  state showMonth = false
+  state monthAnchor = null
+  state pickedDay = null
+  let monthKey = fmtTime(monthAnchor ?? noon, "yyyy-MM")
+  let monthFirst = parseTime(monthKey + "-01") + 12h
+  let nextFirst = parseTime(fmtTime(monthFirst + 32 * 24h, "yyyy-MM") + "-01") + 12h
+  let monthSize = round((nextFirst - monthFirst) / 24h)
+  let calendarOpen = showMonth && section == "Entreno" && connected && monthFirst != null
+  let pageSize = max(1, (screenWidth ?? 360) - 28) + 8
+  let prevKey = fmtTime(monthFirst - 24h,"yyyy-MM")
+  let nextKey = fmtTime(nextFirst,"yyyy-MM")
+  let pageKeys = [prevKey, monthKey, nextKey]
+  let cacheEnabled = calendarOpen && useShared
+  let futureMonth = monthFirst > noon
+  let storedMonth = get(monthCache,monthKey)
+  // Recheck the last month once it closes, including activities synced on its final day.
+  let cacheLifetime = nextFirst <= noon ? 30 * 24h : 15m
+  let cacheFresh = useShared && storedMonth.ok && clockTime < storedMonth.savedAt + cacheLifetime &&
+    (nextFirst > noon || storedMonth.savedAt >= nextFirst - 12h)
+  let requestMonth = calendarOpen && !futureMonth && !cacheFresh
+  source monthData = cmd(requestMonth && useShared ? routeCommand + " month " + sh(monthKey) : "echo {}") every 15m timeout 40s json optional
+  source previousData = cmd(cacheEnabled && monthFirst <= noon && get(monthCache,prevKey) == null ? routeCommand + " month " + sh(prevKey) : "echo {}") every 30m timeout 40s json optional
+  source followingData = cmd(cacheEnabled && nextFirst <= noon && get(monthCache,nextKey) == null ? routeCommand + " month " + sh(nextKey) : "echo {}") every 30m timeout 40s json optional
+
+  on previousData first {
+    if cacheEnabled && value.ok && value.month == prevKey { monthCache = set(monthCache,value.month,merge(value,{savedAt: clockTime})) }
+  }
+  on followingData first {
+    if cacheEnabled && value.ok && value.month == nextKey { monthCache = set(monthCache,value.month,merge(value,{savedAt: clockTime})) }
+  }
+  on monthData first {
+    if cacheEnabled && value.ok && value.month == monthKey {
+      if len(keys(monthCache)) >= 12 && get(monthCache,value.month) == null {
+        let discard = find(keys(monthCache), k => !contains(pageKeys,k))
+        if discard != null { monthCache = remove(monthCache,discard) }
+      }
+      monthCache = set(monthCache,value.month,merge(value,{savedAt: clockTime}))
+    }
+  }
+  on connected { if !value { monthCache = {} } }
+  on calendarOpen { if !value { settling = false; monthDrag = 0 } }
+  every frame {
+    if settling {
+      let remaining = slideTarget - monthDrag
+      if abs(remaining) < 1 {
+        if slideTarget != 0 {
+          monthAnchor = slideTarget < 0 ? nextFirst : monthFirst - 24h
+          pickedDay = null
+        }
+        monthDrag = 0
+        settling = false
+      } else {
+        monthDrag = monthDrag + remaining * (1 - pow(0.001,dt * 3.6))
+      }
+    }
+  }
+  source monthLegacy = http(requestMonth && legacyReady && nextFirst > noon ?
+    "https://personal.connectapi.garmin.com/activitylist-service/activities/search/activities?start=0&limit=99&startDate=${enc(monthKey)}-01&endDate=${enc(monthKey)}-${enc(monthSize)}" : null,
+    {Authorization: "Bearer ${accessToken}"}) every 15m timeout 15s json status
+  source pastLegacy = http(requestMonth && legacyReady && nextFirst <= noon ?
+    "https://personal.connectapi.garmin.com/activitylist-service/activities/search/activities?start=0&limit=99&startDate=${enc(monthKey)}-01&endDate=${enc(monthKey)}-${enc(monthSize)}" : null,
+    {Authorization: "Bearer ${accessToken}"}) every 24h timeout 15s json status
+  let freshMonth = futureMonth ? {ok:true,out:[]} : cacheFresh ? storedMonth :
+    useShared ? (monthData.month == monthKey ? monthData : null) : nextFirst <= noon ? pastLegacy : monthLegacy
+  let monthReply = freshMonth.ok ? freshMonth : storedMonth ?? freshMonth
+  let sessions = calendarOpen && monthReply.ok ? (monthReply.out ?? []).filter(a => fmtTime(parseTime(split(a.startTimeLocal," ")[0]),"yyyy-MM") == monthKey) : []
+  let sessionDays = sessions.map(a => num(fmtTime(parseTime(split(a.startTimeLocal," ")[0]),"d")))
+  let focusDay = pickedDay ?? max(sessionDays) ?? (monthKey == fmtTime(noon,"yyyy-MM") ? num(fmtTime(noon,"d")) : 1)
+  let allSessions = flatten([sessions,get(monthCache,prevKey).out ?? [],get(monthCache,nextKey).out ?? []])
+  let sessionDates = allSessions.map(a => split(a.startTimeLocal," ")[0])
+  let activityKinds = flatten([activities,allSessions]).map(activity => lower(activity.activityType.typeKey ?? ""))
+  let activityIcons = activityKinds.map(kind => get(sportIcons,
+      contains(kind, "run") ? "run" :
+      contains(kind, "hik") || contains(kind, "mountaineer") ? "hike" :
+      contains(kind, "walk") ? "walk" :
+      contains(kind, "cycl") || contains(kind, "bik") ? "bike" :
+      contains(kind, "swim") ? "swim" :
+      contains(kind, "strength") || contains(kind, "weight") ? "strength" :
+      contains(kind, "paddel") || contains(kind, "padel") || contains(kind, "racquet") ||
+        contains(kind, "tennis") || contains(kind, "squash") || contains(kind, "badminton") ||
+        contains(kind, "pickleball") ? "racquet" :
+      contains(kind, "ski") || contains(kind, "snow") ? "snow" : "other"))
+  let activityDays = activities.map(activity => parseTime(split(activity.startTimeLocal ?? "", " ")[0]))
+  let activityDates = activityDays.map(day => fmtTime(day, "d MMM", null, "es"))
+  let activityMonths = activityDays.map(day => fmtTime(day, "yyyy-MM"))
+  let monthStarts = range(len(activities)).filter(i => i == 0 || activityMonths[i] != activityMonths[i - 1])
+  let durationPeak = max(1, max(activities.map(activity => activity.duration ?? 0)))
+
+  component PixelIcon(rows, tint, unit) {
+    Canvas {
+      width: 7 * unit
+      height: 7 * unit
+      sprite(rows, 0, 0, unit, fill: tint)
+    }
+  }
+
+  component Metric(label, amount, total, tint) {
+    Column {
+      weight: 1
+      gap: 5
+      padding: 7
+      background: cardInk
+      border: 1
+      borderColor: pixelGrid
+      radius: 0
+      let valid = amount != null && amount >= 0
+      let currentText = valid ? str(round(amount)) : "—"
+      let totalText = " / " + (total > 0 ? str(round(total)) : "—")
+      let digits = len(currentText) + len(totalText) - 2
+      let readingSize = digits > 10 ? 11 : digits > 8 ? 13 : 15
+      Text { text: label; color: pixelMuted; fontSize: 10; maxLines: 1 }
+      Box {
+        fill: width
+        height: 19
+        align: start
+        Text {
+          spans: [currentText, {text: totalText, fontSize: readingSize - 1, color: "#90a2bc", bold: false}]
+          font: sans
+          bold: true
+          color: pixelText
+          fontSize: readingSize
+          maxLines: 1
+        }
+      }
+      Progress { fill: width; height: 5; value: valid && total > 0 ? reveal * clamp(100 * amount / total, 0, 100) : 0; color: tint; track: pixelGrid }
+    }
+  }
+
+  component Chart(label, readings, points, unit, lower, upper, tint, leftLabel, rightLabel, syncRest) {
+    Column {
+      fill: width
+      padding: 10
+      gap: 5
+      radius: 0
+      background: cardInk
+      border: 1
+      borderColor: pixelGrid
+      let series = points ?? range(len(readings)).map(i => {x: i / max(1, len(readings) - 1), v: readings[i]})
+      let valid = series.filter(point => point.v != null && point.v >= lower && point.v <= upper)
+      let position = syncRest ? restDayIndex / max(1, len(dates) - 1) :
+        (get(chartPositions, label) ?? (points == null ? 1 : null))
+      let selectedDay = syncRest ? restDayIndex : round((position ?? 1) * (len(readings) - 1))
+      let selected = position == null ? last(valid) : points == null ?
+        series[selectedDay] : first(valid.sortBy(point => abs(point.x - position)))
+      let selectedValue = selected.v
+      let selectedTime = points == null ?
+        fmtTime(parseTime(dates[selectedDay]), "EEE d MMM", null, "es") :
+        fmtTime(selected.seconds, "HH:mm")
+      let low = unit == "ms" || unit == "lpm" ? max(0, min(valid.map(point => point.v)) - 5) : lower
+      let high = unit == "ms" || unit == "lpm" ? max(low + 10, max(valid.map(point => point.v)) + 5) : upper
+      Row {
+        Text { text: label; color: pixelText; weight: 1; maxLines: 2 }
+        if selectedValue != null || position != null {
+          Text {
+            text: selectedValue == null ? "Sin datos" :
+              fixed(selectedValue, unit == "h" ? 1 : 0) + (unit == "/100" ? unit : " " + unit)
+            color: tint
+          }
+        }
+      }
+      if len(valid) == 0 {
+        Text { text: "Sin datos sincronizados"; style: muted }
+      } else {
+        Box {
+          fill: width
+          height: 68
+          Canvas {
+            fill: true
+            background: plotInk
+            let span = max(1, high - low)
+            for row in range(5) {
+              for column in range(21) {
+                rect(4 + column * (width - 9) / 20, 6 + row * (height - 12) / 4, 1, 1, fill: pixelGrid)
+              }
+            }
+            clip(0, 0, width * reveal, height) {
+              for i in range(len(series)) {
+                let point = series[i]
+                let previous = i > 0 ? series[i - 1] : null
+                let x = 4 + point.x * (width - 8)
+                let y = height - 6 - 2 * round((point.v - low) / span * (height - 12) / 2)
+                if point.v != null && point.v >= lower && point.v <= upper {
+                  if previous.v != null && previous.v >= lower && previous.v <= upper && (points == null || point.x - previous.x <= 0.05) {
+                    let previousX = 4 + previous.x * (width - 8)
+                    let previousY = height - 6 - 2 * round((previous.v - low) / span * (height - 12) / 2)
+                    let middleX = (previousX + x) / 2
+                    rect(previousX, previousY, middleX - previousX + 1, 2, fill: tint)
+                    rect(middleX, min(previousY, y), 2, abs(y - previousY) + 2, fill: tint)
+                    rect(middleX, y, x - middleX + 1, 2, fill: tint)
+                  }
+                  if points == null {
+                    rect(x - 2, y - 2, 5, 5, fill: tint)
+                  } else {
+                    rect(x, y, 2, 2, fill: tint)
+                  }
+                }
+              }
+              if position != null && selected.x != null {
+                let cursorX = 4 + selected.x * (width - 8)
+                rect(cursorX, 2, 1, height - 4, fill: alpha(tint, 0.6))
+                if selectedValue != null {
+                  let cursorY = height - 6 - 2 * round((selectedValue - low) / span * (height - 12) / 2)
+                  rect(cursorX - 3, cursorY - 3, 7, 7, stroke: pixelText)
+                }
+              }
+            }
+          }
+          Slider {
+            fill: true
+            min: 0
+            max: 1
+            step: 0.002
+            value: position ?? last(valid).x
+            color: transparent
+            track: transparent
+            live: true
+            onChange: {
+              if syncRest {
+                selectedRestDate = dates[round(value * (len(dates) - 1))]
+              } else {
+                chartPositions = set(chartPositions, label, value)
+              }
+            }
+          }
+        }
+        Row {
+          Text { text: leftLabel; color: pixelMuted; weight: 1 }
+          if position != null {
+            Text { text: selectedTime; color: tint; weight: 2; align: center; maxLines: 1 }
+          }
+          Text { text: rightLabel; color: pixelMuted; weight: 1; align: end }
+        }
+      }
+    }
+  }
+
+  component Detail(caption, reading, tint) {
+    Row {
+      fill: width
+      align: center
+      gap: 4
+      Text { text: caption; weight: 1; fontSize: 11; color: pixelMuted }
+      Text { text: reading; fontSize: 11; color: tint; bold: true }
+    }
+  }
+
+  state labZone = 0
+  let labOpen = section == "Pruebas" && connected && useShared && today != null
+  source lab = cmd(labOpen ? routeCommand + " lab " + sh(today) : "echo {}") every 30m timeout 60s json optional
+
+  component LabCard(heading, tint, rows, note) {
+    Column {
+      fill: width
+      background: cardInk
+      border: 1
+      borderColor: pixelGrid
+      padding: [10, 8]
+      gap: 5
+      Text { text: heading; color: tint; fontSize: 13; bold: true }
+      for row in rows {
+        Detail { caption: row[0]; reading: row[1]; tint: tint }
+      }
+      Text { text: note; color: pixelMuted; fontSize: 10 }
+    }
+  }
+
+  component LabView() {
+    Column {
+      fill: width
+      gap: 7
+      Text { text: "Estimaciones propias · últimos 28 días"; color: pixelMuted; fontSize: 11 }
+      if !useShared || lab.ok == false {
+        Text { text: !useShared ? "Configura la clave en [ garmin key ] para consultar el historial." : "Historial no disponible. Toca actualizar para reintentar."; color: pixelGold }
+      } else if lab.date != today {
+        Text { text: "Analizando sueño, actividades y archivos FIT…"; color: pixelMint }
+      } else {
+        let night = last(sleepWeek)
+        let hrv = find(hrvDays, item => item.calendarDate == today)
+        let pulse = last(pulseTrend)
+        let hrs = night.sleepNeed.actual
+        let ratio = hrs > 0 && sleepSeconds > 0 ? sleepSeconds / (60 * hrs) : null
+        let ready = ratio != null && lab.pulse > 0 && pulse > 0 && hrv.weeklyAvg > 0 && hrv.lastNightAvg > 0 && batteryLevel != null && batteryLevel >= 0
+        let score = ready ? round(25 * (min(1,ratio) + min(1,hrv.lastNightAvg/hrv.weeklyAvg) + clamp(1 - (pulse-lab.pulse)/15,0,1) + batteryLevel/100)) : null
+        let hue = !ready ? pixelMuted : score >= 80 ? pixelMint : score >= 60 ? pixelGold : pixelRose
+        Column {
+          fill: width
+          background: cardInk
+          border: 1
+          borderColor: hue
+          padding: 10
+          gap: 6
+          Row {
+            align: center
+            Text { text: "Recuperación"; weight: 1; bold: true; color: pixelText }
+            Text { text: ready ? str(score) + " / 100" : "Sin datos"; fontSize: 20; color: hue; bold: true }
+          }
+          Progress { fill: width; height: 6; value: reveal * (score ?? 0); color: hue; track: pixelGrid }
+          Text { text: !ready ? "Faltan datos de hoy o de referencia" : score >= 80 ? "● Verde · recuperación alta" : score >= 60 ? "● Ámbar · recuperación intermedia" : "● Rojo · recuperación baja"; color: hue; fontSize: 12 }
+          Text { text: "25 % por factor: sueño frente a meta, HRV frente a media semanal, pulso frente a mediana previa y Body Battery actual. Orientativo."; fontSize: 10; color: pixelMuted }
+        }
+        let nightsValid = sleepWeek.filter(n => n.sleepNeed.actual > 0 && n.sleepTimeSeconds > 0)
+        let debt = round(sum(nightsValid, n => max(0, n.sleepNeed.actual - n.sleepTimeSeconds / 60)))
+        let recentBattery = batterySeries.filter(p => p.seconds >= last(batterySeries).seconds - 3h)
+        let spanHours = (last(recentBattery).seconds - first(recentBattery).seconds) / 3600
+        let rate = spanHours >= 1 ? (first(recentBattery).v - last(recentBattery).v) / spanHours : null
+        let remaining = rate > 0 && last(recentBattery).v > 10 ? (last(recentBattery).v - 10) / rate : null
+        let forecast = remaining == null ? "—" : remaining > 24 ? "> 24 h" : fmtTime(last(recentBattery).seconds + remaining * 3600, "HH:mm") + (last(recentBattery).seconds + remaining * 3600 >= midnight + 24h ? " (+1 día)" : "")
+        LabCard {
+          heading: "Descanso y batería"
+          tint: pixelLilac
+          rows: [["Déficit · " + str(len(nightsValid)) + "/7 noches", len(nightsValid) == 0 ? "—" : debt < 60 ? str(debt) + " min" : fmtDuration(debt*60)],["Body Battery al 10 %", forecast]]
+          note: "Suma de horas que faltaron, sin compensar con otras noches. La proyección usa hasta 3 h de descarga y requiere al menos 1 h de datos."
+        }
+        let recentLoad = drop(lab.load,21)
+        let previousLoad = take(drop(lab.load,14),7)
+        Column {
+          fill: width
+          background: cardInk
+          padding: 10
+          gap: 5
+          Text { text: "Carga de actividad · 4 semanas"; color: pixelMint; bold: true; fontSize: 13 }
+          Detail { caption: "Últimos 7 días"; reading: contains(recentLoad,-1) ? "Incompleto" : str(sum(recentLoad)) + " min"; tint: pixelMint }
+          Detail { caption: "7 días anteriores"; reading: contains(previousLoad,-1) ? "Incompleto" : str(sum(previousLoad)) + " min"; tint: pixelMint }
+          Canvas {
+            fill: width
+            height: 70
+            let cell = width / 14
+            for i in range(28) {
+              let x = (i % 14) * cell
+              let y = floor(i / 14) * 35
+              let v = lab.load[i]
+              rect(x+1,y,cell-3,18,fill: v < 0 ? plotInk : v == 0 ? pixelGrid : alpha(pixelMint, reveal * (0.25 + 0.75 * min(1,v/90))))
+              text(fmtTime(noon-(27-i)*24h,"d"),x+cell/2,y+28,size: 9,align: center,color: i == 27 ? pixelMint : pixelMuted)
+            }
+          }
+          Text { text: "Minutos moderados + vigorosos × 2. Más verde indica más carga. Gris = 0. Oscuro = sin datos."; color: pixelMuted; fontSize: 10 }
+          Detail { caption: "Racha de metas de pasos"; reading: str(lab.streak) + (lab.streak == 1 ? " día" : " días"); tint: pixelGold }
+        }
+        LabCard {
+          heading: "Forma física · VO₂ máx."
+          tint: pixelGold
+          rows: [["Primera y última medición", len(lab.vo) >= 2 ? fixed(first(lab.vo),1) + " → " + fixed(last(lab.vo),1) : len(lab.vo) == 1 ? fixed(first(lab.vo),1) : "—"]]
+          note: str(len(lab.vo)) + " mediciones en ml/kg/min. " + (len(lab.vo) < 3 ? "Pocos datos para hablar de tendencia." : "Valores estimados por Garmin.")
+        }
+        LabCard {
+          heading: "Sueño y velocidad en movimiento"
+          tint: pixelLilac
+          rows: [[lab.sport == "" ? "Sesiones" : lab.sport, str(lab.count) + " sesiones"],["Correlación", lab.corr == null ? "Sin datos suficientes" : fixed(lab.corr,2)]]
+          note: "Sueño previo y velocidad en sesiones de al menos 1 km del mismo deporte. " + (lab.corr == null ? "Se necesitan 5 sesiones con variación." : "De −1 a +1. Muestra exploratoria, sin ajustar por terreno ni distancia. No implica causalidad.")
+        }
+        LabCard {
+          heading: "Mejores tramos · carrera"
+          tint: pixelMint
+          rows: lab.marks.map(m => [m.km + " km", str(floor(m.seconds/60)) + ":" + pad(m.seconds%60,2,"0")])
+          note: str(lab.runs) + " carreras analizadas (máx. 6). Tiempo transcurrido, incluidas las pausas, según la distancia del FIT."
+        }
+        Detail { caption: "Actividad más larga"; reading: lab.longest > 0 ? fixed(lab.longest/1000,2) + " km" : "—"; tint: pixelGold }
+        if lab.partial { Text { text: "Análisis parcial · 99 actividades"; color: pixelGold } }
+        if len(lab.groups) > 0 {
+          let zone = lab.groups[min(labZone,len(lab.groups)-1)]
+          Column {
+            fill: width
+            background: cardInk
+            padding: 9
+            gap: 6
+            Text { text: "Mapa de calor · rutas guardadas"; color: pixelMint; bold: true; fontSize: 13 }
+            Row {
+              gap: 5
+              for group,i in lab.groups {
+                Text {
+                  text: "Zona " + str(i+1)
+                  weight: 1
+                  align: center
+                  padding: [1,6]
+                  fontSize: 10
+                  background: plotInk
+                  color: zone.date == group.date ? pixelMint : pixelMuted
+                  onTap: labZone = i
+                }
+              }
+            }
+            Canvas {
+              fill: width
+              height: 174
+              background: plotInk
+              let zoom = min((width-12)/300,1)
+              for i in range(11) { line(i*width/10,0,i*width/10,height,stroke: alpha(pixelGrid,0.35)) }
+              for i in range(6) { line(0,i*height/5,width,i*height/5,stroke: alpha(pixelGrid,0.35)) }
+              for routeLine in zone.lines {
+                let pts = routeLine.map(p => [width/2+p[0]*zoom,height/2+p[1]*zoom])
+                path(pts, stroke: alpha(pixelMint,0.17), width: 7, cap: round)
+                path(pts, stroke: alpha(pixelMint,0.52), width: 2, cap: round)
+              }
+            }
+            Text { text: str(len(zone.lines)) + " rutas · última " + zone.date + ". Más brillo donde se superponen."; color: pixelMuted; fontSize: 10 }
+          }
+        } else { Text { text: "Abre rutas en Entreno para verlas aquí."; color: pixelMuted } }
+      }
+    }
+  }
+
+  component ActivityStats(session) {
+    Column {
+      fill: width
+      gap: 3
+      let cadence = session.averageRunningCadenceInStepsPerMinute
+      let rpm = session.averageBikingCadenceInRevPerMinute
+      let pace = session.distance > 0 && session.duration > 0 ? round(1000 * session.duration / session.distance) : null
+      let moving = session.movingDuration > 0 && pace != null ? round(1000 * session.movingDuration / session.distance) : null
+      let foot = cadence > 0 || contains(["walking","running","hiking","trail_running","treadmill_running"], session.activityType.typeKey)
+      if foot && pace > 0 {
+        Detail { caption: "Ritmo medio"; reading: str(floor(pace / 60)) + ":" + pad(pace % 60, 2, "0") + " min/km"; tint: pixelMint }
+        if moving > 0 && moving < pace {
+          Detail { caption: "En movimiento"; reading: str(floor(moving / 60)) + ":" + pad(moving % 60, 2, "0") + " min/km"; tint: pixelMint }
+        }
+      } else if session.averageSpeed > 0 {
+        Detail { caption: "Velocidad media"; reading: fixed(session.averageSpeed * 3.6, 1) + " km/h"; tint: pixelMint }
+      }
+      if cadence > 0 || rpm > 0 {
+        Detail { caption: "Cadencia media"; reading: cadence > 0 ? str(round(cadence)) + " pasos/min" : str(round(rpm)) + " rpm"; tint: pixelLilac }
+      }
+      if session.calories != null && session.calories >= 0 {
+        Detail { caption: "Calorías"; reading: fmtNum(round(session.calories)) + " kcal"; tint: pixelGold }
+      }
+    }
+  }
+
+  component SleepWindowChart() {
+    Column {
+      fill: width
+      padding: [9, 8]
+      gap: 5
+      radius: 0
+      background: cardInk
+      border: 1
+      borderColor: pixelGrid
+      let night = sleepWeek[restDayIndex]
+      let startRaw = night.sleepStartTimestampGMT
+      let endRaw = night.sleepEndTimestampGMT
+      let start = startRaw > 100000000000 ? startRaw / 1000 : startRaw
+      let end = endRaw > 100000000000 ? endRaw / 1000 : endRaw
+      Row {
+        fill: width
+        align: center
+        gap: 5
+        Text {
+          text: night.sleepTimeSeconds > 0 ?
+            fmtDuration(round(night.sleepTimeSeconds / 60) * 60) + " de sueño" : "Horario de sueño"
+          weight: 1
+          color: pixelText
+          fontSize: 15
+          bold: true
+          maxLines: 1
+        }
+        if start > 0 && end > start {
+          Text {
+            text: fmtTime(start, "HH:mm") + "–" + fmtTime(end, "HH:mm")
+            color: pixelLilac
+            fontSize: 11
+            maxLines: 1
+          }
+        }
+      }
+      let targetMinutes = night.sleepNeed.actual
+      if night.awakeCount != null && night.awakeCount >= 0 {
+        Detail { caption: "Despertares"; reading: str(night.awakeCount); tint: pixelLilac }
+      }
+      if targetMinutes > 0 && night.sleepTimeSeconds > 0 {
+        let missing = max(0, targetMinutes - round(night.sleepTimeSeconds / 60))
+        Detail { caption: "Sueño recomendado"; reading: fmtDuration(targetMinutes * 60); tint: pixelLilac }
+        Detail { caption: "Déficit de sueño"; reading: missing >= 60 ? fmtDuration(missing * 60) : missing > 0 ? str(missing) + " min" : "Sin déficit"; tint: missing > 0 ? pixelGold : pixelMint }
+      }
+      if start > 0 && end > start {
+        Canvas {
+          fill: width
+          height: 45
+          background: plotInk
+          let firstHour = floor(start / 60) * 60 - num(fmtTime(start, "m")) * 60
+          let hours = max(1, ceil((end - firstHour) / 1h))
+          let tickStride = max(1, ceil(hours / 24))
+          let labelStride = max(tickStride, ceil(hours / 6))
+          let left = 16
+          let plotWidth = max(1, width - 2 * left)
+          let startX = left + (start - firstHour) * plotWidth / (hours * 1h)
+          let endX = startX + reveal * (end - start) * plotWidth / (hours * 1h)
+          rect(left, 16, plotWidth, 10, fill: pixelGrid)
+          for hour in range(0, hours + 1, tickStride) {
+            let x = left + hour * plotWidth / hours
+            let label = fmtTime(firstHour + hour * 1h, "HH:mm")
+            let major = hour % labelStride == 0 && (hours - hour >= labelStride || hour == hours)
+            let midnight = label == "00:00"
+            rect(x, midnight ? 9 : 13, midnight ? 2 : 1, midnight ? 20 : 16, fill: midnight ? pixelMuted : pixelGrid)
+            if major {
+              text(label, x, 37, align: center, size: 8, color: pixelMuted)
+            }
+          }
+          if hours % labelStride != 0 {
+            text(fmtTime(firstHour + hours * 1h, "HH:mm"), width - left, 37, align: center, size: 8, color: pixelMuted)
+          }
+          rect(startX, 15, max(1, endX - startX), 12, fill: pixelLilac)
+          rect(startX, 12, 1, 18, fill: pixelText)
+          rect(endX, 12, 1, 18, fill: pixelText)
+        }
+      } else {
+        Text { text: "Sin horario para esta noche"; color: pixelMuted; fontSize: 11 }
+      }
+    }
+  }
+
+  component SleepStageChart() {
+    Column {
+      fill: width
+      padding: [9, 8]
+      gap: 5
+      radius: 0
+      background: cardInk
+      border: 1
+      borderColor: pixelGrid
+      let selected = restDayIndex
+      let night = sleepWeek[selected]
+      let ceiling = max(8h, ceil(max(sleepStageTotals) / 2h) * 2h)
+      Text { text: "Fases del sueño"; color: pixelText; fontSize: 13; maxLines: 1 }
+      if lastNightWithStages == null {
+        Text { text: "Sin fases sincronizadas"; color: pixelMuted }
+      } else {
+        Row {
+          fill: width
+          align: center
+          gap: 5
+          Text {
+            text: fmtTime(parseTime(dates[selected]), "EEE d MMM", null, "es")
+            weight: 1
+            color: pixelMuted
+            fontSize: 11
+            maxLines: 1
+          }
+          if night.sleepScores.overall.value != null {
+            Text { text: "${night.sleepScores.overall.value}/100"; color: pixelMint; fontSize: 11; maxLines: 1 }
+          }
+        }
+        Row {
+          fill: width
+          gap: 0
+          Canvas {
+            width: 23
+            height: 96
+            background: plotInk
+            let baseline = height - 19
+            for tick in range(1, round(ceiling / 2h) + 1) {
+              let y = baseline - tick * 2h / ceiling * (baseline - 7)
+              text("${tick * 2} h", width - 3, y, align: end, size: 8, color: pixelMuted)
+            }
+          }
+          Box {
+            weight: 1
+            height: 96
+            clip: true
+            Canvas {
+              fill: true
+              background: plotInk
+              let baseline = height - 19
+              let cell = width / len(dates)
+              let barWidth = min(23, cell * 0.62)
+              let scale = (baseline - 7) / ceiling
+              rect(selected * cell, 0, cell, height, fill: alpha(pixelLilac, 0.14))
+              rect(0, baseline, width, 1, fill: pixelGrid)
+              for tick in range(1, round(ceiling / 2h) + 1) {
+                rect(0, baseline - tick * 2h * scale, width, 1, fill: pixelGrid)
+              }
+              for i in range(len(dates)) {
+                let x = (i + 0.5) * cell
+                let barScale = scale * (1 - pow(1 - clamp((entranceProgress - i * 0.04) / 0.75, 0, 1), 2))
+                let samples = sleepStages.map(stage => max(0, get(sleepWeek[i], stage.field) ?? 0))
+                for j in range(len(sleepStages)) {
+                  let duration = samples[j]
+                  let from = sum(take(samples, j))
+                  if duration > 0 {
+                    rect(x - barWidth / 2, baseline - (from + duration) * barScale, barWidth, duration * barScale,
+                      fill: i == selected ? sleepStages[j].tint : alpha(sleepStages[j].tint, 0.68))
+                  }
+                }
+                if sleepStageTotals[i] == 0 {
+                  rect(x - 3, baseline - 2, 6, 2, fill: pixelGrid)
+                }
+                text(fmtTime(parseTime(dates[i]), "d"), x, height - 8, align: center,
+                  size: 9, color: i == selected ? pixelLilac : pixelMuted, bold: i == selected)
+              }
+            }
+            Slider {
+              fill: true
+              min: 0
+              max: len(dates)
+              step: 0.01
+              value: selected + 0.5
+              color: transparent
+              track: transparent
+              live: true
+              onChange: selectedRestDate = dates[clamp(floor(value), 0, len(dates) - 1)]
+            }
+          }
+        }
+        if sleepStageTotals[selected] > 0 {
+          Grid {
+            columns: 2
+            gap: 4
+            for stage, index in sleepStages {
+              let seconds = get(night, stage.field)
+              Row {
+                fill: width
+                align: center
+                gap: 4
+                padding: index % 2 == 0 ? [0, 0, 6, 0] : [6, 0, 0, 0]
+                Box { size: 6; background: stage.tint }
+                Text { text: stage.label; weight: 1; color: pixelMuted; fontSize: 10; maxLines: 1 }
+                Text {
+                  text: seconds == null || seconds < 0 ? "—" : "${round(seconds / 60)} min"
+                  color: stage.tint
+                  fontSize: 10
+                  maxLines: 1
+                }
+              }
+            }
+          }
+        } else {
+          Text { text: "Sin fases para esta noche"; color: pixelMuted; fontSize: 11 }
+        }
+      }
+    }
+  }
+
+  component StepChart(label) {
+    Column {
+      fill: width
+      padding: 10
+      gap: 5
+      radius: 0
+      background: cardInk
+      border: 1
+      borderColor: pixelGrid
+      let valid = stepTrend.filter(value => value != null)
+      let ceiling = max(stepPeak, max(stepGoals.filter(goal => goal != null)))
+      let index = indexOf(dates, selectedStepDate)
+      let selected = index >= 0 ? index : 6
+      let count = stepTrend[selected]
+      let goal = stepGoals[selected]
+      Text { text: label; color: pixelText; maxLines: 1 }
+      if len(valid) == 0 {
+        Text { text: "Sin datos sincronizados"; style: muted }
+      } else {
+        Row {
+          Text { text: fmtTime(parseTime(dates[selected]), "EEE d MMM", null, "es"); weight: 1; style: muted }
+          Text { text: count == null ? "Sin datos" : fmtNum(count) + " pasos"; color: pixelGold }
+        }
+        if goal != null {
+          Text {
+            text: "Meta ${fmtNum(goal)}" + (count != null ? " · ${fixed(100 * count / goal, 0)} %" : "")
+            color: pixelMint
+          }
+        }
+        let daily = find(days, entry => entry.calendarDate == dates[selected])
+        let meters = daily.movement.steps.distanceInMeters
+        let burn = daily.calories
+        let intensity = daily.intensityMinutes
+        if meters != null && meters >= 0 {
+          Detail { caption: "Distancia diaria"; reading: fixed(meters / 1000, 2) + " km"; tint: pixelGold }
+        }
+        if burn.burnedActive != null || burn.burnedTotal != null {
+          Detail { caption: "Activas / totales"; reading: (burn.burnedActive == null ? "—" : fmtNum(burn.burnedActive)) + " / " + (burn.burnedTotal == null ? "—" : fmtNum(burn.burnedTotal)) + " kcal"; tint: pixelGold }
+        }
+        if intensity.moderate != null && intensity.vigorous != null {
+          Detail { caption: "Intensidad"; reading: str(intensity.moderate + 2 * intensity.vigorous) + " min"; tint: pixelMint }
+          Text { text: str(intensity.moderate) + " min moderados + " + str(intensity.vigorous) + " min vigorosos × 2"; fontSize: 10; color: pixelMuted }
+        }
+        Box {
+          fill: width
+          height: 82
+          Canvas {
+            fill: true
+            background: plotInk
+            let columnWidth = width / 7
+            let chartHeight = height - 5
+            for i in range(7) {
+              let value = stepTrend[i]
+              let dailyGoal = stepGoals[i]
+              let left = i * columnWidth + 4
+              let barWidth = max(1, columnWidth - 8)
+              let blocks = value == null ? 0 : max(1, round(12 * value / ceiling))
+              let blockHeight = chartHeight / 12
+              if i == selected {
+                rect(left - 2, 0, barWidth + 4, height, fill: alpha(pixelGold, 0.14))
+              }
+              let growth = 1 - pow(1 - clamp((entranceProgress - i * 0.04) / 0.75, 0, 1), 2)
+              for block in range(round(blocks * growth)) {
+                rect(left, height - (block + 1) * blockHeight, barWidth, blockHeight - 1,
+                  fill: i == selected ? pixelGold : alpha(pixelGold, 0.68))
+              }
+              if dailyGoal != null {
+                let y = height - chartHeight * dailyGoal / ceiling
+                rect(left, y, barWidth, 2, fill: pixelMint)
+              }
+            }
+          }
+          Slider {
+            fill: true
+            min: 0
+            max: 7
+            step: 0.01
+            value: selected + 0.5
+            color: alpha(yellow, 0)
+            track: alpha(yellow, 0)
+            live: true
+            onChange: selectedStepDate = dates[clamp(floor(value), 0, 6)]
+          }
+        }
+        Row {
+          Text { text: trendStart; style: muted; weight: 1 }
+          Text { text: "— Meta diaria"; color: pixelMint; weight: 2; align: center; maxLines: 1 }
+          Text { text: trendEnd; style: muted; weight: 1; align: end }
+        }
+      }
+    }
+  }
+
+  component MonthView() {
+    Column {
+      fill: width
+      gap: 5
+      Row {
+        align: center
+        Text { text: "‹"; fontSize: 20; color: pixelMint; padding: [12,2]; onTap: { slideTarget = pageSize; settling = true } }
+        Text { text: fmtTime(monthFirst,"MMMM yyyy",null,"es"); align: center; weight: 1; color: pixelText; onTap: { monthAnchor = null; pickedDay = null } }
+        Text { text: "›"; fontSize: 20; color: pixelMint; padding: [12,2]; onTap: { slideTarget = pageSize * -1; settling = true } }
+      }
+      Box {
+        fill: width
+        clip: true
+        height: 252
+        drag: horizontal
+        onDrag: {
+          settling = false
+          monthDrag = clamp(monthDrag + dx,-pageSize,pageSize)
+        }
+        onDragEnd: {
+          slideTarget = abs(vx) > 420 ? (vx < 0 ? pageSize * -1 : pageSize) :
+            abs(monthDrag) > pageSize * 0.26 ? (monthDrag < 0 ? pageSize * -1 : pageSize) : 0
+          settling = true
+        }
+        for pageIndex in range(3) {
+          let keyMonth = pageKeys[pageIndex]
+          let firstStamp = parseTime(keyMonth + "-01") + 12h
+          let afterStamp = parseTime(fmtTime(firstStamp + 32 * 24h,"yyyy-MM") + "-01") + 12h
+          let daysInPage = round((afterStamp - firstStamp) / 24h)
+          let blanks = indexOf(["Mon","Tue","Wed","Thu","Fri","Sat","Sun"],fmtTime(firstStamp,"EEE",null,"en"))
+          Grid {
+            columns: 7
+            gap: 3
+            fill: width
+            offset: [monthDrag + (pageIndex - 1) * pageSize,0]
+            for initial in ["L","M","X","J","V","S","D"] {
+              Text { text: initial; align: center; color: pixelMuted; fontSize: 10 }
+            }
+            for slot in range(blanks + daysInPage) {
+              let n = slot - blanks + 1
+              let stamp = keyMonth + (n < 10 ? "-0" : "-") + str(n)
+              let matches = range(len(sessionDates)).filter(i => sessionDates[i] == stamp)
+              let current = stamp == today
+              Column {
+                height: 36
+                gap: 2
+                padding: [0,2]
+                background: n < 1 ? transparent : (pageIndex == 1 && n == focusDay) ? pixelGrid : plotInk
+                border: n > 0 && (current || (pageIndex == 1 && n == focusDay)) ? 1 : 0
+                borderColor: current ? pixelMint : pixelLilac
+                onTap: { if n > 0 && pageIndex == 1 { pickedDay = n } }
+                if n > 0 {
+                  Text { text: str(n); align: center; fontSize: 10; color: current ? pixelMint : len(matches) > 0 ? pixelText : pixelMuted }
+                  if len(matches) > 0 {
+                    let icon = activityIcons[len(activities) + matches[0]]
+                    Row {
+                      gap: 2
+                      align: center
+                      Spacer { weight: 1 }
+                      PixelIcon { rows: icon.rows; tint: icon.tint; unit: 1.6 }
+                      if len(matches) > 1 { Text { text: "×${len(matches)}"; fontSize: 8; color: pixelGold } }
+                      Spacer { weight: 1 }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if !monthReply.ok {
+        Text { text: monthReply == null ? "Cargando actividades…" : "No se pudo cargar el mes"; color: pixelMuted }
+      } else {
+        Row {
+          align: center
+          Text { weight: 1; text: fmtTime(monthFirst + (focusDay - 1) * 24h,"d 'de' MMMM",null,"es") + (contains(sessionDays,focusDay) ? "" : " · Sin actividades"); color: pixelMint; fontSize: 11 }
+          if useShared && !freshMonth.ok {
+            Text { text: freshMonth == null ? "Actualizando…" : "Sin actualizar"; color: pixelMuted; fontSize: 9 }
+          }
+        }
+        for i in range(len(sessions)).filter(i => sessionDays[i] == focusDay) {
+          let a = sessions[i]
+          let icon = activityIcons[len(activities) + i]
+          Row {
+            background: cardInk
+            padding: 8
+            align: center
+            gap: 8
+            onTap: url("https://connect.garmin.com/modern/activity/${enc(str(a.activityId))}")
+            PixelIcon { rows: icon.rows; tint: icon.tint; unit: 2 }
+            Column {
+              weight: 1
+              gap: 2
+              Text { text: a.activityName ?? "Actividad"; maxLines: 2 }
+              Text { text: fmtDuration(round(a.duration ?? 0)) + (a.distance > 0 ? " · " + fixed(a.distance / 1000,1) + " km" : ""); color: pixelMuted; fontSize: 10 }
+              ActivityStats { session: a }
+            }
+            Text { text: "↗"; color: pixelMint }
+          }
+        }
+        if monthReply.partial || (!useShared && len(sessions) >= 99) { Text { text: "Listado parcial"; style: muted } }
+      }
+    }
+  }
+
+  component WeekSummary(label, items, distance) {
+    Column {
+      weight: 1
+      padding: [8, 6]
+      gap: 2
+      radius: 0
+      background: cardInk
+      border: 1
+      borderColor: pixelGrid
+      Text { text: label; color: pixelMint; fontSize: 11; maxLines: 2 }
+      Text { text: len(items) == 1 ? "1 sesión" : "${len(items)} sesiones"; fontSize: 11; maxLines: 1 }
+      Text {
+        spans: [
+          fmtDuration(round(sum(items, entry => entry.duration ?? 0))) + " · ",
+          {text: fixed(distance / 1000, 1) + " km", color: pixelGold}
+        ]
+        fontSize: 10
+        maxLines: 2
+      }
+      Canvas {
+        fill: width
+        height: 7
+        let cell = width / 12
+        let blocks = distance > 0 ? max(1, round(12 * distance / weekDistancePeak)) : 0
+        let progress = blocks * (1 - pow(1 - entranceProgress, 2))
+        for i in range(12) {
+          let barWidth = max(1, cell - 1)
+          rect(i * cell, 1, barWidth, 5, fill: pixelGrid)
+          if i < progress {
+            rect(i * cell, 1, barWidth * min(1, progress - i), 5, fill: pixelGold)
+          }
+        }
+      }
+    }
+  }
+
+  component ActivityTimeline() {
+    Column {
+      fill: width
+      gap: 5
+      Box {
+        fill: width
+        height: 102
+        clip: true
+        Canvas {
+          fill: true
+          background: plotInk
+          let count = max(1, len(activities))
+          let cell = width / count
+          let plotTop = 19
+          let baseline = height - 23
+          let cursorX = (historyPosition + 0.5) * cell
+          let grow = 1 - pow(1 - entranceProgress, 2)
+          for row in range(4) {
+            let y = plotTop + row * (baseline - plotTop) / 3
+            rect(0, y, width, 1, fill: pixelGrid)
+          }
+          rect(0, 0, width, 15, fill: cardInk)
+          rect(cursorX - cell / 2, 15, cell, height - 15, fill: alpha(pixelMint, 0.12))
+          rect(cursorX, 16, 1, baseline - 15, fill: alpha(pixelMint, 0.8))
+          for group in range(len(monthStarts)) {
+            let start = monthStarts[group]
+            let end = monthStarts[group + 1] ?? count
+            let month = fmtTime(activityDays[start], "MMM", null, "es")
+            if start > 0 {
+              rect(start * cell, 0, 1, height, fill: pixelGrid)
+            }
+            if month != null {
+              text(month, (start + end) * cell / 2, 7.5, align: center, size: 8, color: pixelMuted)
+            }
+          }
+          for i in range(len(activities)) {
+            let icon = activityIcons[i]
+            let duration = activities[i].duration ?? 0
+            let barWidth = min(19, cell * 0.61)
+            let x = (i + 0.5) * cell
+            let barHeight = duration > 0 ? max(2, (baseline - plotTop - 1) * duration / durationPeak * grow) : 1
+            let pixel = min(1.7, cell / 10)
+            rect(x - barWidth / 2, baseline - barHeight, barWidth, barHeight,
+              fill: i == historyIndex ? icon.tint : alpha(icon.tint, 0.68))
+            sprite(icon.rows, x - 3.5 * pixel, baseline + 5, pixel, fill: icon.tint)
+          }
+        }
+        Slider {
+          fill: true
+          min: 0
+          max: max(1, len(activities))
+          step: 0.01
+          value: historyPosition + 0.5
+          color: transparent
+          track: transparent
+          live: true
+          onChange: {
+            historyPosition = clamp(value - 0.5, 0, historyEnd)
+            historyDelay = 0.3
+          }
+        }
+      }
+      Row {
+        fill: width
+        Text { text: activityDates[0]; weight: 1; fontSize: 10; color: pixelMuted }
+        Text { text: last(activityDates); weight: 1; align: end; fontSize: 10; color: pixelMuted }
+      }
+      Row {
+        fill: width
+        align: center
+        gap: 7
+        PixelIcon { rows: activityIcons[selectedIndex].rows; tint: activityIcons[selectedIndex].tint; unit: 2 }
+        Column {
+          weight: 1
+          gap: 1
+          Text { text: selectedActivity.activityName ?? "Actividad"; color: pixelText; maxLines: 1 }
+          Text {
+            text: join(filter([
+              activityDates[selectedIndex],
+              selectedActivity.duration == null ? null : fmtDuration(round(selectedActivity.duration)),
+              selectedActivity.distance > 0 ? fixed(selectedActivity.distance / 1000, 1) + " km" : null
+            ], item => item != null), " · ")
+            color: pixelMuted
+            fontSize: 10
+            maxLines: 1
+          }
+        }
+        if selectedId != "" {
+          Text {
+            text: "Garmin ↗"
+            color: pixelMint
+            fontSize: 10
+            padding: [4, 5]
+            onTap: url("https://connect.garmin.com/modern/activity/${enc(selectedId)}")
+          }
+        }
+      }
+      ActivityStats { session: selectedActivity }
+
+    }
+  }
+
+  component BatteryReplay() {
+    Column {
+      fill: width
+      if routeReply.activity == selectedId && routeReply.watchBattery != null && routeReply.deviceName != null {
+        let cell = routeReply.watchBattery
+        let reading = last(cell.points.filter(p => p[0] <= replayPosition))
+        let used = cell.start - cell.end
+        let ink = used < 0 ? pixelMint : pixelGold
+        Column {
+          fill: width
+          background: plotInk
+          padding: [8,5]
+          border: 1
+          borderColor: pixelGrid
+          gap: 3
+          Detail { caption: routeReply.deviceName; reading: str(cell.start) + " % → " + str(cell.end) + " %"; tint: ink }
+          Canvas {
+            fill: width
+            height: 36
+            let low = min(cell.points.map(p => p[1]))
+            let high = max(cell.points.map(p => p[1]))
+            let trace = cell.points.map(p => [3 + clamp(p[0],0,1)*(width-6), high == low ? height/2 : 3 + (high-p[1])/(high-low)*(height-6)])
+            for i in range(1,len(trace)) {
+              let prev = trace[i-1]
+              let pt = trace[i]
+              line(prev[0],prev[1],pt[0],prev[1],stroke: ink,width: 1.5)
+              line(pt[0],prev[1],pt[0],pt[1],stroke: ink,width: 1.5)
+            }
+            let cursor = 3 + replayPosition * (width-6)
+            line(last(trace)[0],last(trace)[1],width-3,last(trace)[1],stroke: alpha(ink,0.5))
+            if replayAvailable {
+              rect(cursor,0,1,height,fill: pixelText)
+              if reading != null {
+                let y = high == low ? height/2 : 3 + (high-reading[1])/(high-low)*(height-6)
+                circle(cursor,y,2.5,fill: ink,stroke: pixelText)
+              }
+            }
+          }
+          if replayAvailable {
+            Detail { caption: "Batería en reproducción"; reading: reading == null ? "Sin lectura aún" : str(reading[1]) + " % · " + (reading[1] == cell.start ? "" : reading[1] > cell.start ? "+" : "−") + str(abs(cell.start-reading[1])) + " pp"; tint: ink }
+          }
+          Row {
+            fill: width
+            align: center
+            gap: 4
+            Text { weight: 1; text: (used < 0 ? "Carga media: " : "Consumo medio: ") + (cell.seconds >= 600 ? replace(fixed(abs(used)*3600/cell.seconds,1),".",",") + " %/h" : "—"); color: pixelMuted; fontSize: 11 }
+            Text { text: "Total: " + str(abs(used)) + " %"; color: ink; fontSize: 11; bold: true }
+          }
+        }
+      }
+    }
+  }
+
+  component ReplayGraph() {
+    Column {
+      fill: width
+      padding: 8
+      gap: 4
+      radius: 0
+      background: cardInk
+      border: 1
+      borderColor: pixelGrid
+      let index = round(replayPosition * max(0, len(replaySamples) - 1))
+      let sample = replaySamples[index]
+      let metrics = [
+        {label: "Altitud", unit: "m", tint: pixelGold, values: replaySamples.map(row => row[0]), value: sample[0]},
+        {label: "Pulso", unit: "lpm", tint: pixelRose, values: replaySamples.map(row => row[1]), value: sample[1]}
+      ]
+      for metric in metrics {
+        Row {
+          fill: width
+          Text { text: metric.label; color: pixelText; weight: 1; fontSize: 11 }
+          Text { text: metric.value == null ? "—" : "${round(metric.value)} ${metric.unit}"; color: metric.tint; fontSize: 11 }
+        }
+        let valid = metric.values.filter(value => value != null)
+        if len(valid) == 0 {
+          Text { text: "Sin datos en el recorrido"; fontSize: 9; color: pixelMuted }
+        } else {
+          Canvas {
+            fill: width
+            height: 36
+            background: plotInk
+            let low = min(valid)
+            let span = max(1, max(valid) - low)
+            let cursor = 3 + replayPosition * (width - 6)
+            for row in range(3) {
+              rect(3, 5 + row * (height - 10) / 2, width - 6, 1, fill: pixelGrid)
+            }
+            for i in range(len(metric.values)) {
+              let value = metric.values[i]
+              let previous = i > 0 ? metric.values[i - 1] : null
+              let spacing = (width - 6) / max(1, len(metric.values) - 1)
+              let x = 3 + i * spacing
+              let y = height - 5 - (value - low) / span * (height - 10)
+              if value != null {
+                if previous != null {
+                  let previousY = height - 5 - (previous - low) / span * (height - 10)
+                  line(x - spacing, previousY, x, y, stroke: metric.tint, width: 1.4)
+                } else {
+                  rect(x, y, 2, 2, fill: metric.tint)
+                }
+              }
+            }
+            rect(cursor, 1, 1, height - 2, fill: pixelText)
+            if metric.value != null {
+              let cursorY = height - 5 - (metric.value - low) / span * (height - 10)
+              rect(cursor - 2, cursorY - 2, 5, 5, fill: metric.tint, stroke: pixelText)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  component ReplayControls() {
+    Column {
+      fill: width
+      gap: 2
+      Row {
+        fill: width
+        align: center
+        Text {
+          text: replayPlaying ? "[ pausa ]" : replayPosition >= 1 ? "[ repetir ]" : "[ reproducir ]"
+          color: pixelMint
+          padding: [3, 6]
+          onTap: {
+            if replayPosition >= 1 { replayPosition = 0 }
+            replayPlaying = !replayPlaying
+          }
+        }
+        Spacer { weight: 1 }
+        Text {
+          text: replay.duration == null ? "${round(replayPosition * 100)} %" :
+            "${fmtDuration(round(replayPosition * replay.duration))} / ${fmtDuration(round(replay.duration))}"
+          fontSize: 10
+          color: pixelMuted
+        }
+      }
+      Slider {
+        fill: width
+        height: 20
+        min: 0
+        max: 1
+        step: 0.002
+        value: replayPosition
+        color: pixelMint
+        track: pixelGrid
+        live: true
+        onChange: {
+          replayPlaying = false
+          replayPosition = value
+        }
+      }
+    }
+  }
+
+  component RouteMap(mapHeight, geometry, basemap, showReplay) {
+    Box {
+      fill: width
+      height: mapHeight
+      align: bottomEnd
+      Canvas {
+        fill: true
+        let scale = min((width - 18) / max(0.001, geometry.width), (height - 18) / max(0.001, geometry.height))
+        let trackWidth = 2 * max((basemap.points ?? []).map(point => abs(point[0])))
+        let trackHeight = 2 * max((basemap.points ?? []).map(point => abs(point[1])))
+        let mapScale = basemap == null ? 0 : min(max(width / basemap.width, height / basemap.height),
+          (width - 18) / max(1, trackWidth), (height - 24) / max(1, trackHeight))
+        let track = basemap == null ?
+          geometry.points.map(point => [width / 2 + point[0] * scale, height / 2 + point[1] * scale]) :
+          basemap.points.map(point => [width / 2 + point[0] * mapScale, height / 2 + point[1] * mapScale])
+        let start = first(track)
+        let finish = last(track)
+        rect(0, 0, width, height, radius: 6, fill: surface)
+        if basemap != null {
+          let mapWidth = basemap.width * mapScale
+          let mapHeight = basemap.height * mapScale
+          let left = (width - mapWidth) / 2
+          let top = (height - mapHeight) / 2
+          clip(max(0, left), max(0, top), min(width, mapWidth), min(height, mapHeight)) {
+            rect(left, top, mapWidth, mapHeight, fill: "#f2efe9")
+            for tile in basemap.tiles {
+              image(tile.path, width / 2 + tile.x * mapScale, height / 2 + tile.y * mapScale,
+                256 * mapScale, 256 * mapScale)
+            }
+          }
+          path(track, stroke: "#ffffff", width: 4.5, cap: round)
+        }
+        path(track, stroke: basemap == null ? accent : "#145aca", width: 2.6, cap: round)
+        circle(start[0], start[1], 3.5, fill: "#27864b", stroke: "#ffffff", width: 1)
+        circle(finish[0], finish[1], 3.5, fill: "#145aca", stroke: "#ffffff", width: 1)
+        if showReplay && len(replayPoints) > 1 {
+          let cursor = replayPosition * (len(replayPoints) - 1)
+          let before = floor(cursor)
+          let after = min(before + 1, len(replayPoints) - 1)
+          let remainder = cursor - before
+          let p = replayPoints[before]
+          let q = replayPoints[after]
+          let factor = basemap == null ? scale : mapScale
+          let x = width / 2 + (p[0] + (q[0] - p[0]) * remainder) * factor
+          let y = height / 2 + (p[1] + (q[1] - p[1]) * remainder) * factor
+          rect(x - 5, y - 5, 10, 10, fill: "#ffffff")
+          rect(x - 3, y - 3, 6, 6, fill: "#dc2762")
+        }
+      }
+      if basemap != null {
+        Text {
+          text: "© OpenStreetMap"
+          width: 100
+          align: end
+          padding: [3, 1]
+          fontSize: 8
+          maxLines: 1
+          background: "#ffffff"
+          color: "#222222"
+          onTap: url("https://www.openstreetmap.org/copyright")
+        }
+      }
+    }
+  }
+
+  component DialMetric(label, reading, tint, fraction, bars, glyph, tab) {
+    Column {
+      weight: 1
+      fill: height
+      justify: spaceBetween
+      gap: 2
+      padding: [4, 3]
+      background: cardInk
+      border: 1
+      borderColor: pixelGrid
+      radius: 0
+      onTap: {
+        entranceProgress = 0
+        section = tab
+        replayPlaying = false
+        selectedRestDate = null
+        selectedStepDate = null
+        chartPositions = {}
+        screen()
+      }
+      Row {
+        fill: width
+        align: center
+        gap: 2
+        PixelIcon { rows: glyph; tint: tint; unit: 1 }
+        Text { text: label; weight: 1; font: sans; fontSize: 8; color: tint; maxLines: 1 }
+      }
+      Text { text: reading; fontSize: 13; color: pixelText; bold: true; maxLines: 1 }
+      if label == "Pasos" {
+        Text { text: "Sem. " + weeklyText; font: sans; fontSize: len(weeklyText) > 6 ? 7 : 8; color: tint; maxLines: 1 }
+      } else {
+        Canvas {
+          fill: width
+          height: 9
+          if bars == null {
+            let cell = width / 10
+            for i in range(10) {
+              rect(i * cell, 2, max(1, cell - 1), 6,
+                fill: i < round(10 * clamp(fraction, 0, 1)) ? tint : pixelGrid)
+            }
+          } else {
+            let cell = width / 7
+            for i in range(7) {
+              let blocks = bars[i] > 0 ? max(1, round(3 * min(1, bars[i] / 10))) : 0
+              for block in range(3) {
+                rect(i * cell, 6 - 3 * block, max(1, cell - 1), 2,
+                  fill: block < blocks ? tint : pixelGrid)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  onTap: {
+    selectedRestDate = null
+    selectedStepDate = null
+    chartPositions = {}
+    if section != "Entreno" { entranceProgress = 0 }
+    screen()
+  }
+  Column {
+    fill: true
+    gap: 5
+    if connected {
+      if latestActivity != null {
+        Row {
+          fill: width
+          align: center
+          padding: [5, 3]
+          gap: 6
+          background: cardInk
+          border: 1
+          borderColor: pixelGrid
+          radius: 0
+          onTap: {
+            showMonth = false
+            section = "Entreno"
+            historyDelay = 0
+            historyPosition = 0
+            historyTarget = 0
+            entranceProgress = 0
+            replayPosition = 0
+            replayPlaying = false
+            selectedRestDate = null
+            selectedStepDate = null
+            chartPositions = {}
+            screen()
+          }
+          PixelIcon {
+            rows: activityIcons[0].rows
+            tint: activityIcons[0].tint
+            unit: 3
+          }
+          Column {
+            weight: 1
+            gap: 1
+            Row {
+              fill: width
+              gap: 3
+              Text { text: "ÚLTIMA ACTIVIDAD"; weight: 1; fontSize: 8; bold: true; color: pixelMint; maxLines: 1 }
+              if latestDate != null {
+                Text { text: fmtTime(latestDate, "d MMM", null, "es"); fontSize: 8; color: pixelMuted; maxLines: 1 }
+              }
+            }
+            Text {
+              text: latestActivity.activityName ?? "Actividad"
+              font: sans
+              fontSize: 16
+              color: pixelText
+              bold: true
+              maxLines: 1
+            }
+            Text {
+              text: join(filter([
+                latestActivity.distance > 0 ? fixed(latestActivity.distance / 1000, 1) + " km" : null,
+                latestActivity.duration != null ? fmtDuration(round(latestActivity.duration)) : null
+              ], part => part != null), " · ")
+              fontSize: 10
+              color: pixelMuted
+              maxLines: 1
+            }
+          }
+        }
+      } else {
+        Box {
+          fill: width
+          height: 48
+          align: center
+          background: cardInk
+          Column {
+            Text { text: "Garmin Connect"; color: accent; maxLines: 1 }
+            Text {
+              text: recent == null ? "Cargando actividad…" : recent.ok ? "Sin actividades" : "Actividad no disponible"
+              style: muted
+              maxLines: 1
+            }
+          }
+        }
+      }
+      if (tileHeight ?? 0) >= 165 {
+        let mapStatus = latestRouteReply.activity == latestId ? latestRouteReply.status : null
+        if latestActivity != null && latestRoute != null {
+          RouteMap { mapHeight: min(165, tileHeight - 124); geometry: latestRoute; basemap: latestRouteReply.map; showReplay: false }
+        } else {
+          Box {
+            fill: width
+            height: min(165, tileHeight - 124)
+            align: center
+            background: plotInk
+            Text {
+              text: latestActivity == null ? (recent == null ? "Cargando…" : "Sin recorrido") :
+                mapStatus == null ? "Cargando mapa…" :
+                mapStatus == "empty" ? "Sin ruta GPS" : "Mapa no disponible"
+              align: center
+              color: pixelMuted
+              fontSize: 10
+              maxLines: 1
+            }
+          }
+        }
+      }
+      Spacer { weight: 1 }
+      Row {
+        fill: width
+        height: 42
+        gap: 4
+        DialMetric {
+          label: "Energía"
+          tab: "Energía"
+          reading: batteryLevel != null && batteryLevel >= 0 ? str(batteryLevel) : "—"
+          tint: pixelMint
+          glyph: ["...xx..", "..xx...", ".xx....", ".xxxxx.", "...xx..", "..xx...", "..x...."]
+          fraction: batteryLevel != null ? batteryLevel / 100 : 0
+          bars: null
+        }
+        DialMetric {
+          label: "Sueño"
+          tab: "Descanso"
+          reading: sleepSeconds > 0 ? fixed(sleepSeconds / 3600, 1) + " h" : "—"
+          tint: pixelLilac
+          glyph: ["...xx..", "..xx...", ".xx....", ".xx...x", ".xxx.xx", "..xxxx.", "...xx.."]
+          fraction: 0
+          bars: sleepHours
+        }
+        DialMetric {
+          label: "Pasos"
+          tab: "Energía"
+          reading: steps != null && steps >= 0 ? fmtNum(steps) : "—"
+          tint: pixelGold
+          glyph: [".xx....", ".xx..xx", "..x..xx", "......x", ".x.....", ".xx..x.", ".....xx"]
+          fraction: 0
+          bars: null
+        }
+      }
+    } else {
+      Text { text: "Garmin Connect"; color: accent; maxLines: 1 }
+      Text { text: statusText; style: muted; maxLines: 2 }
+    }
+  }
+
+  screen {
+    title: "Garmin Connect"
+    Column {
+      padding: [14, 6, 14, 2]
+      gap: 5
+      if !connected {
+        Text { text: statusText; style: muted }
+        Button {
+          text: "Abrir Garmin Connect"
+          onTap: url("https://connect.garmin.com/app/settings/personalApiToken")
+        }
+        Spacer { weight: 1 }
+      } else {
+        Row {
+          gap: 6
+          for name in ["Descanso", "Entreno", "Energía", "Pruebas"] {
+            Box {
+              weight: 1
+              padding: [6, 7]
+              background: section == name ? cardInk : plotInk
+              border: 1
+              borderColor: section == name ? pixelMint : pixelGrid
+              radius: 0
+              onTap: {
+                if section != name { entranceProgress = 0 }
+                if name == "Entreno" && section != name {
+                  replayPosition = 0
+                  replayPlaying = false
+                }
+                if name != "Entreno" { replayPlaying = false }
+                section = name
+              }
+              Text { text: name; fontSize: 11; color: section == name ? pixelMint : pixelMuted; fill: width; align: center; maxLines: 1 }
+            }
+          }
+        }
+        Spacer { height: 2 }
+        Column {
+          weight: 1
+          scroll: true
+          gap: 7
+          if section == "Pruebas" { LabView {} }
+          if section == "Descanso" {
+            SleepWindowChart {}
+            SleepStageChart {}
+            Chart { label: "Variabilidad nocturna (HRV)"; readings: hrvTrend; points: null; unit: "ms"; lower: 1; upper: 500; tint: pixelLilac; leftLabel: trendStart; rightLabel: trendEnd; syncRest: true }
+            Chart { label: "Pulso en reposo"; readings: pulseTrend; points: null; unit: "lpm"; lower: 1; upper: 250; tint: pixelRose; leftLabel: trendStart; rightLabel: trendEnd; syncRest: true }
+          }
+          if section == "Entreno" {
+            if training.ok {
+              Row {
+                fill: width
+                gap: 8
+                WeekSummary { label: "Esta semana"; items: thisWeek; distance: thisWeekDistance }
+                WeekSummary { label: "Semana anterior"; items: lastWeek; distance: lastWeekDistance }
+              }
+              if len(trainingActivities) >= 99 {
+                Text { text: "Totales parciales · límite de 99 actividades"; style: muted }
+              }
+            } else {
+              Text { text: training == null ? "Cargando comparación…" : "Comparación no disponible"; style: muted }
+            }
+            Row {
+              gap: 6
+              for view in ["Recientes","Calendario"] {
+                let active = showMonth == (view == "Calendario")
+                Text {
+                  text: view
+                  weight: 1
+                  align: center
+                  padding: [2,6]
+                  fontSize: 11
+                  background: active ? cardInk : plotInk
+                  color: active ? pixelMint : pixelMuted
+                  onTap: {
+                    showMonth = view == "Calendario"
+                    monthAnchor = null
+                    pickedDay = null
+                    replayPlaying = false
+                  }
+                }
+              }
+            }
+            if showMonth {
+              MonthView {}
+            } else if selectedActivity != null {
+              ActivityTimeline {}
+              if route != null {
+                RouteMap { mapHeight: 150; geometry: route; basemap: routeMap; showReplay: true }
+              } else if selectedId != "" {
+                if routeStatus == null {
+                  Text { text: "Cargando recorrido…"; color: pixelMuted }
+                } else if routeStatus == "empty" {
+                  Text { text: "Esta actividad no incluye ruta GPS"; color: pixelMuted }
+                } else if routeStatus == "missing" {
+                  Text { text: "Garmin no ofrece el archivo FIT de esta actividad"; color: pixelMuted }
+                }
+              }
+              if replayAvailable {
+                ReplayControls {}
+                BatteryReplay {}
+                if len(replaySamples) > 0 {
+                  ReplayGraph {}
+                } else {
+                  Text { text: "Altitud y pulso no disponibles sin el archivo FIT"; color: pixelMuted; fontSize: 10 }
+                }
+              }
+              if !replayAvailable { BatteryReplay {} }
+              if !useShared && (routeStatus == "setup" || routeStatus == "key" || replayNeedsKey) {
+                Text {
+                  text: "Guarda la clave una vez en [ garmin key ] para cargar también las rutas y el FIT."
+                  color: pixelMuted
+                  fontSize: 10
+                }
+              }
+              if routeStatus == "retry" {
+                Text { text: "La ruta no se pudo descargar. Toca Actualizar para reintentar."; style: muted }
+              }
+            }
+            if !showMonth && len(activities) == 0 {
+              Text { text: recent == null ? "Cargando actividades…" : recent.ok ? "Sin actividades" : "Historial no disponible"; style: muted }
+            }
+          }
+          if section == "Energía" {
+            Row {
+              gap: 6
+              Metric { label: "Body Battery"; amount: batteryLevel; total: 100; tint: pixelMint }
+              Metric { label: "Estrés medio"; amount: stressToday; total: 100; tint: pixelRose }
+              Metric { label: "Pasos"; amount: steps; total: stepGoal; tint: pixelGold }
+            }
+            Row {
+              fill: width
+              align: center
+              gap: 8
+              background: cardInk
+              border: 1
+              borderColor: pixelGold
+              radius: 0
+              padding: [10, 7]
+              PixelIcon { rows: [".xx....", ".xx..xx", "..x..xx", "......x", ".x.....", ".xx..x.", ".....xx"]; tint: pixelGold; unit: 2 }
+              Text { text: "Pasos esta semana"; weight: 1; fontSize: 12; color: pixelText }
+              Text { text: weeklyTotal == null ? "Datos incompletos" : weeklyText; color: pixelGold; fontSize: weeklyTotal == null ? 10 : 20; bold: true }
+            }
+            let weekIntensity = drop(dates, 6 - max(0, weekday)).map(date => find(days, entry => entry.calendarDate == date).intensityMinutes)
+            if day.intensityMinutes.goal > 0 && all(weekIntensity, item => item.moderate != null && item.vigorous != null) {
+              let earned = sum(weekIntensity, item => item.moderate + 2 * item.vigorous)
+              Column {
+                fill: width
+                padding: [10, 6]
+                background: cardInk
+                gap: 4
+                Detail { caption: "Intensidad esta semana"; reading: str(earned) + " / " + str(day.intensityMinutes.goal) + " min"; tint: pixelMint }
+                Progress { fill: width; height: 4; value: reveal * min(100, 100 * earned / day.intensityMinutes.goal); color: pixelMint; track: pixelGrid }
+              }
+            }
+            StepChart { label: "Actividad diaria · últimos 7 días" }
+            Chart { label: "Body Battery durante el día"; readings: []; points: batterySeries; unit: "/100"; lower: 0; upper: 100; tint: pixelMint; leftLabel: "00:00"; rightLabel: "24:00"; syncRest: false }
+            Chart { label: "Estrés medio por día"; readings: stressTrend; points: null; unit: "/100"; lower: 0; upper: 100; tint: pixelGold; leftLabel: trendStart; rightLabel: trendEnd; syncRest: false }
+          }
+        }
+      }
+      if confirmingKeyChange {
+        Row {
+          fill: width
+          align: center
+          gap: 6
+          Spacer { weight: 1 }
+          if connected || useShared || apiKey != null {
+            Button {
+              text: "Desconectar"
+              onTap: {
+                confirmingKeyChange = false
+                accessToken = null
+                apiKey = null
+                authCode = null
+                requesting = false
+                lastUpdate = null
+                sharedConfigured = false
+                monthCache = {}
+                run(routeCommand + " disconnect")
+              }
+            }
+          }
+          Button {
+            text: "Cambiar clave"
+            onTap: {
+              confirmingKeyChange = false
+              showMonth = false
+              monthCache = {}
+              terminal(routeCommand + " configure", "Garmin Connect")
+            }
+          }
+        }
+      }
+      Row {
+        fill: width
+        align: center
+        Text {
+          text: "[ garmin key ]"
+          font: mono
+          color: red
+          padding: [10, 5]
+          onTap: {
+            if confirmingKeyChange || connected || useShared || apiKey != null { confirmingKeyChange = !confirmingKeyChange }
+            else { terminal(routeCommand + " configure", "Garmin Connect") }
+          }
+        }
+        Spacer { weight: 1 }
+        Text {
+          text: lastUpdate == null ? "—" : fmtTime(lastUpdate, "HH:mm")
+          font: mono
+          fontSize: 10
+          color: pixelMuted
+          maxLines: 1
+        }
+        Text {
+          text: "[ actualizar ]"
+          font: mono
+          color: accent
+          padding: [10, 5]
+          onTap: {
+            if !useShared && !requesting && (!connected || recent.code == 401 || wellness.code == 401) {
+              refreshAt = 0
+            }
+            if calendarOpen && !futureMonth && storedMonth.ok {
+              monthCache = set(monthCache,monthKey,merge(storedMonth,{savedAt: 0}))
+            }
+            refresh()
+          }
+        }
+      }
+    }
+  }
+}

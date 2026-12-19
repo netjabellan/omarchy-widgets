@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Recorrido Garmin · Google Maps</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100dvh; display: grid; grid-template-rows: auto 1fr; background: #e7eef1; color: #172833; font: 16px system-ui, sans-serif; }
+    header { padding: 14px 18px; background: #fff; }
+    h1 { font-size: 19px; margin: 0; }
+    #route-controls { margin-top: 10px; }
+    #route-controls label { display: flex; justify-content: space-between; gap: 12px; }
+    #route-position { width: 100%; height: 32px; margin: 0; accent-color: #145aca; }
+    #route-reading { font-variant-numeric: tabular-nums; }
+    main { position: relative; min-height: 300px; }
+    #map { position: absolute; inset: 0; }
+    #status { position: absolute; z-index: 1; inset: 12px 12px auto; margin: 0 auto; max-width: 420px; padding: 10px 12px; background: #fff; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Recorrido de Garmin</h1>
+    <div id="route-controls" hidden>
+      <label for="route-position">Posición en la ruta <output id="route-reading" for="route-position"></output></label>
+      <input id="route-position" type="range" min="0" value="0" step="1">
+    </div>
+  </header>
+  <main>
+    <div id="map" aria-label="Mapa del recorrido GPS"></div>
+    <p id="status" role="status">Cargando Google Maps…</p>
+    <div id="fallback" hidden>
+      <a href="https://connect.garmin.com/modern/activity/__GARMIN_ACTIVITY__">Abrir en Garmin Connect</a>
+    </div>
+  </main>
+  <script>
+    const points = __GARMIN_COORDINATES__;
+    const mapsKey = __GOOGLE_MAPS_KEY__;
+    const routeError = __GARMIN_ERROR__;
+    const duration = __GARMIN_DURATION__;
+    const status = document.getElementById("status");
+    const controls = document.getElementById("route-controls");
+    const slider = document.getElementById("route-position");
+    const reading = document.getElementById("route-reading");
+    const kilometers = new Intl.NumberFormat("es", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+    const coordinates = points.map(({lat, lng}) => ({lat, lng}));
+    let failed = false;
+
+    function distanceBetween(a, b) {
+      const radians = Math.PI / 180;
+      const sineLat = Math.sin((b.lat - a.lat) * radians / 2);
+      const sineLng = Math.sin((b.lng - a.lng) * radians / 2);
+      const h = sineLat ** 2 + Math.cos(a.lat * radians) * Math.cos(b.lat * radians) * sineLng ** 2;
+      return 12742000 * Math.asin(Math.sqrt(Math.min(1, h)));
+    }
+
+    function elapsed(seconds) {
+      if (!Number.isFinite(seconds)) return "—";
+      const total = Math.floor(seconds);
+      return [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60]
+        .map(part => String(part).padStart(2, "0")).join(":");
+    }
+
+    function addRouteControls(map) {
+      const distances = [Number.isFinite(points[0].meters) ? points[0].meters : 0];
+      for (let i = 1; i < points.length; i++) {
+        const previous = points[i - 1];
+        const point = points[i];
+        const step = Number.isFinite(previous.meters) && Number.isFinite(point.meters)
+          && point.meters >= previous.meters ? point.meters - previous.meters : distanceBetween(previous, point);
+        distances.push(distances[i - 1] + step);
+      }
+      const progress = new google.maps.Polyline({
+        map,
+        strokeColor: "#145aca",
+        strokeWeight: 5,
+        icons: [{icon: {path: google.maps.SymbolPath.CIRCLE, scale: 6, fillColor: "#145aca",
+          fillOpacity: 1, strokeColor: "#fff", strokeWeight: 2}, offset: "100%"}]
+      });
+      const update = () => {
+        const index = Number(slider.value);
+        const point = coordinates[index];
+        progress.setPath(index ? coordinates.slice(0, index + 1) : [point, point]);
+        if (map.getBounds() && !map.getBounds().contains(point)) map.panTo(point);
+        const recorded = points[index].seconds;
+        const span = distances.at(-1) - distances[0];
+        const fraction = span > 0 ? (distances[index] - distances[0]) / span : index / (points.length - 1);
+        const estimate = !Number.isFinite(recorded) && Number.isFinite(duration);
+        const time = estimate ? "≈ " + elapsed(Math.round(duration * fraction)) : elapsed(recorded);
+        reading.value = `${kilometers.format(distances[index] / 1000)} km · ${time}`;
+        slider.setAttribute("aria-valuetext", reading.value);
+      };
+      slider.max = points.length - 1;
+      slider.addEventListener("input", update);
+      controls.hidden = false;
+      update();
+    }
+
+    window.gm_authFailure = () => {
+      failed = true;
+      controls.hidden = true;
+      status.hidden = false;
+      status.textContent = "Google rechazó la clave. Comprueba Maps JavaScript API y los permisos para http://127.0.0.1:8769/*.";
+    };
+
+    window.showGarminRoute = () => {
+      if (failed) return;
+      const map = new google.maps.Map(document.getElementById("map"), {
+        center: coordinates[0],
+        zoom: 15,
+        streetViewControl: false,
+        fullscreenControl: false
+      });
+      const bounds = new google.maps.LatLngBounds();
+      for (const point of coordinates) bounds.extend(point);
+      new google.maps.Polyline({
+        map,
+        path: coordinates,
+        strokeColor: "#ffffff",
+        strokeWeight: 7
+      });
+      new google.maps.Polyline({
+        map,
+        path: coordinates,
+        strokeColor: "#6485a6",
+        strokeWeight: 4,
+        icons: [
+          { icon: { path: google.maps.SymbolPath.CIRCLE, scale: 4, fillColor: "#27864b", fillOpacity: 1, strokeColor: "#fff", strokeWeight: 1.5 }, offset: "0%" },
+          { icon: { path: google.maps.SymbolPath.CIRCLE, scale: 4, fillColor: "#145aca", fillOpacity: 1, strokeColor: "#fff", strokeWeight: 1.5 }, offset: "100%" }
+        ]
+      });
+      addRouteControls(map);
+      map.fitBounds(bounds, 38);
+      google.maps.event.addListenerOnce(map, "idle", () => {
+        if (map.getZoom() > 19) map.setZoom(19);
+        if (!failed) status.hidden = true;
+      });
+    };
+
+    if (routeError) {
+      status.textContent = routeError;
+      const fallback = document.getElementById("fallback");
+      status.append(document.createElement("br"), fallback.firstElementChild);
+    } else {
+      const loader = document.createElement("script");
+      loader.src = "https://maps.googleapis.com/maps/api/js?" + new URLSearchParams({
+        key: mapsKey, callback: "showGarminRoute", loading: "async", v: "weekly"
+      });
+      loader.async = true;
+      loader.onerror = () => { status.textContent = "No se pudo cargar Google Maps. Comprueba la conexión."; };
+      document.head.append(loader);
+    }
+  </script>
+</body>
+</html>
